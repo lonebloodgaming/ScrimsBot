@@ -1,118 +1,125 @@
-import os
-import json
 import discord
 from discord import app_commands
-from flask import Flask
-from threading import Thread
+from discord.ext import commands
+import json
+import os
 
-# -----------------------
-# Flask keep-alive (Replit)
-# -----------------------
-app = Flask("")
+# ================= CONFIG =================
 
-@app.route("/")
-def home():
-    return "Bot is running"
+TOKEN = os.getenv("DISCORD_TOKEN")  # Set this in Replit Secrets
+DATA_FILE = "data.json"
+MAX_TEAMS = 20
 
-def run_web():
-    app.run(host="0.0.0.0", port=8080)
+# ================= BOT SETUP =================
 
-Thread(target=run_web).start()
-
-# -----------------------
-# Discord bot (SLASH ONLY)
-# -----------------------
 intents = discord.Intents.default()
-client = discord.Client(intents=intents)
-tree = app_commands.CommandTree(client)
+bot = commands.Bot(command_prefix="!", intents=intents)
+tree = bot.tree
 
-TOKEN = os.getenv("TOKEN")
+# ================= DATA HELPERS =================
 
-DATA_FILE = "data/scrims.json"
-SCRIMS_OPEN_FILE = "data/status.json"
+def load_data():
+    if not os.path.exists(DATA_FILE):
+        return {"open": False, "teams": []}
+    with open(DATA_FILE, "r") as f:
+        return json.load(f)
 
-os.makedirs("data", exist_ok=True)
-
-# Initialize files if missing
-if not os.path.exists(DATA_FILE):
+def save_data(data):
     with open(DATA_FILE, "w") as f:
-        json.dump([], f)
-
-if not os.path.exists(SCRIMS_OPEN_FILE):
-    with open(SCRIMS_OPEN_FILE, "w") as f:
-        json.dump({"open": False}, f)
+        json.dump(data, f, indent=4)
 
 def is_open():
-    with open(SCRIMS_OPEN_FILE) as f:
-        return json.load(f)["open"]
+    return load_data()["open"]
 
 def set_open(value: bool):
-    with open(SCRIMS_OPEN_FILE, "w") as f:
-        json.dump({"open": value}, f)
+    data = load_data()
+    data["open"] = value
+    save_data(data)
 
-# -----------------------
-# EVENTS
-# -----------------------
-@client.event
+# ================= EVENTS =================
+
+@bot.event
 async def on_ready():
     await tree.sync()
-    print(f"✅ Logged in as {client.user}")
+    print(f"✅ Logged in as {bot.user}")
     print("✅ Slash commands synced")
 
-# -----------------------
-# SLASH COMMANDS
-# -----------------------
+# ================= SLASH COMMANDS =================
 
-@tree.command(name="open", description="Open scrims registration")
-async def open_scrims(interaction: discord.Interaction):
+@tree.command(name="scrims_open", description="Open scrims registration")
+@app_commands.checks.has_permissions(administrator=True)
+async def scrims_open(interaction: discord.Interaction):
     set_open(True)
-    await interaction.response.send_message("✅ Scrims registration is now **OPEN**")
+    await interaction.response.send_message(
+        "✅ **Scrims registration is now OPEN**", ephemeral=False
+    )
 
-@tree.command(name="close", description="Close scrims registration")
-async def close_scrims(interaction: discord.Interaction):
+@tree.command(name="scrims_close", description="Close scrims registration")
+@app_commands.checks.has_permissions(administrator=True)
+async def scrims_close(interaction: discord.Interation):
     set_open(False)
-    await interaction.response.send_message("🔒 Scrims registration is now **CLOSED**")
+    await interaction.response.send_message(
+        "🔒 **Scrims registration is now CLOSED**", ephemeral=False
+    )
 
 @tree.command(name="register", description="Register your team")
-@app_commands.describe(team_name="Your team name")
+@app_commands.describe(team_name="Enter your team name")
 async def register(interaction: discord.Interaction, team_name: str):
-    if not is_open():
+    data = load_data()
+
+    if not data["open"]:
         await interaction.response.send_message(
-            "❌ Registration is currently **closed**",
-            ephemeral=True
+            "❌ Registration is currently **CLOSED**", ephemeral=True
         )
         return
 
-    with open(DATA_FILE) as f:
-        teams = json.load(f)
-
-    teams.append({
-        "team": team_name,
-        "registered_by": interaction.user.name
-    })
-
-    with open(DATA_FILE, "w") as f:
-        json.dump(teams, f, indent=4)
-
-    await interaction.response.send_message(
-        f"✅ Team **{team_name}** registered successfully!"
-    )
-
-@tree.command(name="slots", description="Show registered teams")
-async def slots(interaction: discord.Interaction):
-    with open(DATA_FILE) as f:
-        teams = json.load(f)
-
-    if not teams:
-        await interaction.response.send_message("📭 No teams registered yet")
+    if team_name in data["teams"]:
+        await interaction.response.send_message(
+            "⚠️ This team is already registered.", ephemeral=True
+        )
         return
 
-    msg = "\n".join([f"{i+1}. {t['team']}" for i, t in enumerate(teams)])
+    if len(data["teams"]) >= MAX_TEAMS:
+        await interaction.response.send_message(
+            "🚫 Slots are **FULL**.", ephemeral=True
+        )
+        return
+
+    data["teams"].append(team_name)
+    save_data(data)
+
     await interaction.response.send_message(
-        f"📋 **Registered Teams ({len(teams)}):**\n{msg}"
+        f"✅ **{team_name}** registered successfully!",
+        ephemeral=False
     )
 
-# -----------------------
-# START BOT
-# -----------------------
-client.run(TOKEN)
+@tree.command(name="slots", description="View registered teams")
+async def slots(interaction: discord.Interaction):
+    data = load_data()
+
+    if not data["teams"]:
+        await interaction.response.send_message(
+            "📭 No teams registered yet.", ephemeral=True
+        )
+        return
+
+    msg = "\n".join([f"{i+1}. {team}" for i, team in enumerate(data["teams"])])
+    await interaction.response.send_message(
+        f"📋 **Registered Teams ({len(data['teams'])}/{MAX_TEAMS})**\n{msg}",
+        ephemeral=False
+    )
+
+# ================= ERROR HANDLING =================
+
+@scrims_open.error
+@scrims_close.error
+async def admin_error(interaction: discord.Interaction, error):
+    if isinstance(error, app_commands.MissingPermissions):
+        await interaction.response.send_message(
+            "❌ You must be an **Administrator** to use this command.",
+            ephemeral=True
+        )
+
+# ================= RUN BOT =================
+
+bot.run(TOKEN)

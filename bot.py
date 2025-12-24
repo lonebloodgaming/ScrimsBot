@@ -1,110 +1,118 @@
-import discord
-from discord.ext import commands
-from discord import app_commands
-import json
 import os
-from config import TOKEN, ADMIN_ROLE, POINTS_TABLE
-
-# ------------------- Flask server for Render -------------------
+import json
+import discord
+from discord import app_commands
 from flask import Flask
 from threading import Thread
 
+# -----------------------
+# Flask keep-alive (Replit)
+# -----------------------
 app = Flask("")
 
 @app.route("/")
 def home():
     return "Bot is running"
 
-def run():
-    port = int(os.environ.get("PORT", 10000))  # Use Render's assigned port
-    app.run(host="0.0.0.0", port=port)
+def run_web():
+    app.run(host="0.0.0.0", port=8080)
 
-Thread(target=run).start()
-# --------------------------------------------------------------
+Thread(target=run_web).start()
 
-# ------------------- Discord Bot Setup ------------------------
+# -----------------------
+# Discord bot (SLASH ONLY)
+# -----------------------
 intents = discord.Intents.default()
-bot = commands.Bot(command_prefix="!", intents=intents)
+client = discord.Client(intents=intents)
+tree = app_commands.CommandTree(client)
+
+TOKEN = os.getenv("TOKEN")
 
 DATA_FILE = "data/scrims.json"
+SCRIMS_OPEN_FILE = "data/status.json"
 
-scrims = {
-    "open": False,
-    "teams": []
-}
+os.makedirs("data", exist_ok=True)
 
-def save():
+# Initialize files if missing
+if not os.path.exists(DATA_FILE):
     with open(DATA_FILE, "w") as f:
-        json.dump(scrims, f, indent=2)
+        json.dump([], f)
 
-def load():
-    global scrims
-    try:
-        with open(DATA_FILE) as f:
-            scrims = json.load(f)
-    except FileNotFoundError:
-        save()
+if not os.path.exists(SCRIMS_OPEN_FILE):
+    with open(SCRIMS_OPEN_FILE, "w") as f:
+        json.dump({"open": False}, f)
 
-@bot.event
+def is_open():
+    with open(SCRIMS_OPEN_FILE) as f:
+        return json.load(f)["open"]
+
+def set_open(value: bool):
+    with open(SCRIMS_OPEN_FILE, "w") as f:
+        json.dump({"open": value}, f)
+
+# -----------------------
+# EVENTS
+# -----------------------
+@client.event
 async def on_ready():
-    load()
-    await bot.tree.sync()
-    print("Scrims bot ready")
-# --------------------------------------------------------------
+    await tree.sync()
+    print(f"✅ Logged in as {client.user}")
+    print("✅ Slash commands synced")
 
-# ------------------- Commands ------------------------
-# Open registration
-@bot.tree.command(name="open")
-@app_commands.checks.has_role(ADMIN_ROLE)
+# -----------------------
+# SLASH COMMANDS
+# -----------------------
+
+@tree.command(name="open", description="Open scrims registration")
 async def open_scrims(interaction: discord.Interaction):
-    scrims["open"] = True
-    scrims["teams"] = []
-    save()
-    await interaction.response.send_message("✅ Registration OPEN")
+    set_open(True)
+    await interaction.response.send_message("✅ Scrims registration is now **OPEN**")
 
-# Close registration
-@bot.tree.command(name="close")
-@app_commands.checks.has_role(ADMIN_ROLE)
+@tree.command(name="close", description="Close scrims registration")
 async def close_scrims(interaction: discord.Interaction):
-    scrims["open"] = False
-    save()
-    await interaction.response.send_message("❌ Registration CLOSED")
+    set_open(False)
+    await interaction.response.send_message("🔒 Scrims registration is now **CLOSED**")
 
-# Register team
-@bot.tree.command(name="register")
+@tree.command(name="register", description="Register your team")
+@app_commands.describe(team_name="Your team name")
 async def register(interaction: discord.Interaction, team_name: str):
-    if not scrims["open"]:
-        await interaction.response.send_message("❌ Registration closed")
+    if not is_open():
+        await interaction.response.send_message(
+            "❌ Registration is currently **closed**",
+            ephemeral=True
+        )
         return
-    if team_name in scrims["teams"]:
-        await interaction.response.send_message("⚠️ Team already registered")
-        return
-    scrims["teams"].append(team_name)
-    slot = len(scrims["teams"])
-    save()
-    await interaction.response.send_message(f"✅ {team_name} registered | Slot {slot}")
 
-# List slots
-@bot.tree.command(name="slots")
-async def slots(interaction: discord.Interaction):
-    if not scrims["teams"]:
-        await interaction.response.send_message("No teams registered")
-        return
-    msg = "**📋 SLOT LIST**\n"
-    for i, t in enumerate(scrims["teams"], 1):
-        msg += f"{i}. {t}\n"
-    await interaction.response.send_message(msg)
+    with open(DATA_FILE) as f:
+        teams = json.load(f)
 
-# Record points
-@bot.tree.command(name="points")
-@app_commands.checks.has_role(ADMIN_ROLE)
-async def points(interaction: discord.Interaction, team: str, position: int, kills: int):
-    placement = POINTS_TABLE.get(position, 0)
-    total = placement + kills
+    teams.append({
+        "team": team_name,
+        "registered_by": interaction.user.name
+    })
+
+    with open(DATA_FILE, "w") as f:
+        json.dump(teams, f, indent=4)
+
     await interaction.response.send_message(
-        f"🏆 {team} Results\nPlacement: {placement}\nKills: {kills}\nTotal: {total}"
+        f"✅ Team **{team_name}** registered successfully!"
     )
-# ------------------------------------------------------
 
-# Run bot
-bot.run(TOKEN)
+@tree.command(name="slots", description="Show registered teams")
+async def slots(interaction: discord.Interaction):
+    with open(DATA_FILE) as f:
+        teams = json.load(f)
+
+    if not teams:
+        await interaction.response.send_message("📭 No teams registered yet")
+        return
+
+    msg = "\n".join([f"{i+1}. {t['team']}" for i, t in enumerate(teams)])
+    await interaction.response.send_message(
+        f"📋 **Registered Teams ({len(teams)}):**\n{msg}"
+    )
+
+# -----------------------
+# START BOT
+# -----------------------
+client.run(TOKEN)
